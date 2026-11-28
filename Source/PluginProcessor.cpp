@@ -535,6 +535,8 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     std::array<int, 2>   dlyModes {};
     std::array<bool, 2>  spaceActive {};
 
+    const float crossFb = params.sysCrossFeed->load();
+
     for (size_t s = 0; s < 2; ++s)
     {
         auto& sp  = params.spaces[s];
@@ -553,8 +555,11 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         dlySamplesL[s] = (timeMs * 0.001f) * sr;
         dlySamplesR[s] = (dlyModes[s] == 3) ? (dlySamplesL[s] * 0.75f) : dlySamplesL[s]; // Dual-Tap Offset
 
-        dlyFb[s]     = freeze ? 0.995f : juce::jlimit (0.0f, 1.05f, sp.dlyFeed->load() + modDlyFeed[s]);
-        dlyRevMix[s] = sp.dlyRevMix->load();
+        // Feedback-Deckelung: Effektives Gesamt-Feedback inkl. Cross-Feedback sicher unter 0.96 halten
+        const float rawFb     = sp.dlyFeed->load() + modDlyFeed[s];
+        const float maxSafeFb = juce::jmax (0.45f, 0.96f - crossFb * 0.22f);
+        dlyFb[s]              = freeze ? 0.992f : juce::jlimit (0.0f, maxSafeFb, rawFb);
+        dlyRevMix[s]          = sp.dlyRevMix->load();
 
         const float toneCut = juce::jmap (sp.dlyTone->load(), 450.0f, 16000.0f);
         dsp.dlyToneFilterL.setCutoffFrequency (toneCut);
@@ -562,8 +567,12 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
 
         juce::Reverb::Parameters revP;
         const float decaySec = juce::jlimit (0.1f, 25.0f, sp.revDecay->load() + modDecay[s]);
-        revP.roomSize   = freeze ? 1.0f : juce::jlimit (0.05f, 0.99f, 0.25f + (decaySec / 25.0f) * 0.60f + sp.revSize->load() * 0.14f + modSize[s] * 0.1f);
-        revP.damping    = sp.revDamp->load();
+        // Sanfterer Anstieg von roomSize + Mindest-Damping bei langen Decays gegen metallisches Ringing
+        const float baseRoom = 0.24f + std::sqrt (decaySec / 25.0f) * 0.56f + sp.revSize->load() * 0.14f + modSize[s] * 0.08f;
+        revP.roomSize   = freeze ? 0.99f : juce::jlimit (0.05f, 0.955f, baseRoom);
+
+        const float minSafeDamp = juce::jmap (juce::jlimit (0.0f, 1.0f, decaySec / 25.0f), 0.12f, 0.34f);
+        revP.damping    = juce::jmax (sp.revDamp->load(), minSafeDamp);
         revP.wetLevel   = 1.0f;
         revP.dryLevel   = 0.0f;
         revP.width      = 1.0f;
@@ -587,7 +596,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
 
     const int sysMode   = static_cast<int> (params.sysMode->load());
     const float drive   = params.sysDrive->load();
-    const float crossFb = params.sysCrossFeed->load();
 
     // Input-Drive anwenden
     if (drive > 0.001f)
@@ -638,6 +646,17 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
     }
 
+    // Sanfter Soft-Limiter für Feedback-Schleifen (unter -3 dBFS völlig linear)
+    auto softLimitFeedback = [] (float x) noexcept -> float
+    {
+        constexpr float knee = 0.70f;
+        const float ax = std::abs (x);
+        if (ax <= knee)
+            return x;
+        const float sign = (x >= 0.0f) ? 1.0f : -1.0f;
+        return sign * (knee + (1.0f - knee) * std::tanh ((ax - knee) / (1.0f - knee)));
+    };
+
     // Hilfsfunktion zur Berechnung einer SpaceEngine (Delay + Reverb)
     auto renderSpaceUnit = [&] (size_t s, juce::AudioBuffer<float>& ioBuf, float crossInL, float crossInR)
     {
@@ -648,12 +667,15 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
 
         auto& dsp = dspSpaces[s];
-        const float modDepth = params.spaces[s].revMod->load();
+        const float modDepth  = params.spaces[s].revMod->load();
         const float preDlySmp = (params.spaces[s].revPreDly->load() * 0.001f) * sr;
         const float mixRatio  = dlyRevMix[s];
 
         auto* lPtr = ioBuf.getWritePointer (0);
         auto* rPtr = ioBuf.getWritePointer (1);
+
+        const float safeCrossL = softLimitFeedback (crossInL) * 0.22f;
+        const float safeCrossR = softLimitFeedback (crossInR) * 0.22f;
 
         // 1. Stereo-Delay + Pre-Delay
         for (int i = 0; i < numSamples; ++i)
@@ -672,24 +694,30 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
                 filtL = std::tanh (filtL * 1.4f);
                 filtR = std::tanh (filtR * 1.4f);
             }
+            else
+            {
+                // Transparente Soft-Limit-Sicherung in der Feedback-Schleife
+                filtL = softLimitFeedback (filtL);
+                filtR = softLimitFeedback (filtR);
+            }
 
-            const float inL = lPtr[i] + crossInL * 0.25f;
-            const float inR = rPtr[i] + crossInR * 0.25f;
+            const float inL = lPtr[i] + safeCrossL;
+            const float inR = rPtr[i] + safeCrossR;
 
             if (dlyModes[s] == 1) // Ping-Pong
             {
-                dsp.dlyLineL.pushSample (0, inL + filtR * dlyFb[s]);
-                dsp.dlyLineR.pushSample (1, inR + filtL * dlyFb[s]);
+                dsp.dlyLineL.pushSample (0, softLimitFeedback (inL + filtR * dlyFb[s]));
+                dsp.dlyLineR.pushSample (1, softLimitFeedback (inR + filtL * dlyFb[s]));
             }
             else
             {
-                dsp.dlyLineL.pushSample (0, inL + filtL * dlyFb[s]);
-                dsp.dlyLineR.pushSample (1, inR + filtR * dlyFb[s]);
+                dsp.dlyLineL.pushSample (0, softLimitFeedback (inL + filtL * dlyFb[s]));
+                dsp.dlyLineR.pushSample (1, softLimitFeedback (inR + filtR * dlyFb[s]));
             }
 
-            // Delay-Anteil + Signal für Reverb-Input
-            const float toRevL = inL * (1.0f - mixRatio * 0.35f) + filtL * mixRatio;
-            const float toRevR = inR * (1.0f - mixRatio * 0.35f) + filtR * mixRatio;
+            // Delay-Anteil + Signal für Reverb-Input (leichtes Headroom-Scaling bei hohem Mix)
+            const float toRevL = softLimitFeedback (inL * (1.0f - mixRatio * 0.35f) + filtL * mixRatio * 0.88f);
+            const float toRevR = softLimitFeedback (inR * (1.0f - mixRatio * 0.35f) + filtR * mixRatio * 0.88f);
 
             dsp.preDlyL.pushSample (0, toRevL);
             dsp.preDlyR.pushSample (1, toRevR);
@@ -705,6 +733,13 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         juce::dsp::AudioBlock<float> spaceBlock (ioBuf);
         juce::dsp::ProcessContextReplacing<float> spaceCtx (spaceBlock);
         dsp.reverb.process (spaceCtx);
+
+        // 3. Ausgang des Reverb-Tanks sanft abfangen (verhindert resonante Pegelspitzen bei Serial A > B)
+        for (int i = 0; i < numSamples; ++i)
+        {
+            lPtr[i] = softLimitFeedback (lPtr[i] * 0.90f);
+            rPtr[i] = softLimitFeedback (rPtr[i] * 0.90f);
+        }
     };
 
     // Routing-Reihenfolge ausführen
