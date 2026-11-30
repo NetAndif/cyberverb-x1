@@ -430,6 +430,11 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
     }
 
+    // Globaler Input Gain (vor Peak-Metering, Drive & FX)
+    const float inGain = juce::Decibels::decibelsToGain (inputGainDb.load (std::memory_order_acquire));
+    if (std::abs (inGain - 1.0f) > 0.0001f)
+        buffer.applyGain (inGain);
+
     // Input Peak L & R messen
     const float inPeakL = buffer.getMagnitude (0, 0, numSamples);
     const float inPeakR = buffer.getMagnitude (1, 0, numSamples);
@@ -1203,6 +1208,7 @@ void CyberverbX1AudioProcessor::getStateInformation (juce::MemoryBlock& destData
         xml->setAttribute ("midiPickupEnabled", isMidiPickupEnabled());
         xml->setAttribute ("tailsEnabled", isTailsEnabled());
         xml->setAttribute ("linkABEnabled", isLinkABEnabled());
+        xml->setAttribute ("inputGainDb", static_cast<double> (getInputGainDb()));
 
         for (int k = 0; k < numAssignKnobs; ++k)
         {
@@ -1225,6 +1231,7 @@ void CyberverbX1AudioProcessor::setStateInformation (const void* data, int sizeI
         setMidiPickupEnabled (xmlState->getBoolAttribute ("midiPickupEnabled", true));
         setTailsEnabled (xmlState->getBoolAttribute ("tailsEnabled", true));
         setLinkABEnabled (xmlState->getBoolAttribute ("linkABEnabled", false));
+        setInputGainDb (static_cast<float> (xmlState->getDoubleAttribute ("inputGainDb", 0.0)));
 
         for (int k = 0; k < numAssignKnobs; ++k)
         {

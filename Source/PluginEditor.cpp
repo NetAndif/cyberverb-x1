@@ -7,7 +7,6 @@ CyberverbX1AudioProcessorEditor::CyberverbX1AudioProcessorEditor (CyberverbX1Aud
     setLookAndFeel (&cyberverbLookAndFeel);
     setWantsKeyboardFocus (true);
     backgroundImage = juce::ImageCache::getFromMemory (BinaryData::background_main_png, BinaryData::background_main_pngSize);
-    backgroundImage = juce::ImageCache::getFromMemory (BinaryData::background_main_png, BinaryData::background_main_pngSize);
     tabImages[static_cast<size_t> (ActiveTab::Routing)]    = juce::ImageCache::getFromMemory (BinaryData::tab_routing_png,    BinaryData::tab_routing_pngSize);
     tabImages[static_cast<size_t> (ActiveTab::SpaceA)]     = juce::ImageCache::getFromMemory (BinaryData::tab_space_a_png,    BinaryData::tab_space_a_pngSize);
     tabImages[static_cast<size_t> (ActiveTab::SpaceB)]     = juce::ImageCache::getFromMemory (BinaryData::tab_space_b_png,    BinaryData::tab_space_b_pngSize);
@@ -117,7 +116,7 @@ CyberverbX1AudioProcessorEditor::CyberverbX1AudioProcessorEditor (CyberverbX1Aud
         addAndMakeVisible (btn);
     }
 
-    // --- 8 Matrix-Buttons (ON A, ON B, SOLO A, SOLO B, COPY A>B, SWAP A/B, FREEZE, RAND) ---
+    // --- 8 Matrix-Buttons (ON A, ON B, LINK A/B, MUTE IN, COPY A>B, SWAP A/B, FREEZE, RAND) ---
     for (size_t i = 0; i < matrixButtons.size(); ++i)
     {
         auto& btn = matrixButtons[i];
@@ -127,7 +126,7 @@ CyberverbX1AudioProcessorEditor::CyberverbX1AudioProcessorEditor (CyberverbX1Aud
         addAndMakeVisible (btn);
     }
 
-    // --- 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, SYSTEM) ---
+    // --- 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, TAILS) ---
     for (size_t i = 0; i < systemButtons.size(); ++i)
     {
         auto& btn = systemButtons[i];
@@ -244,6 +243,22 @@ CyberverbX1AudioProcessorEditor::CyberverbX1AudioProcessorEditor (CyberverbX1Aud
         mainFaderAttachments[i] = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
             audioProcessor.apvts, pID, fader);
     }
+
+    // --- Globaler Input Gain Drehregler in der unteren Statusleiste ---
+    inputGainKnob.setSliderStyle (juce::Slider::RotaryVerticalDrag);
+    inputGainKnob.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    inputGainKnob.setRange (-24.0, 12.0, 0.1);
+    inputGainKnob.setValue (audioProcessor.getInputGainDb(), juce::dontSendNotification);
+    inputGainKnob.setDoubleClickReturnValue (true, 0.0);
+    inputGainKnob.setColour (juce::Slider::rotarySliderFillColourId, CyberverbColours::engineA);
+    inputGainKnob.setTooltip ("Global Input Gain (-24 to +12 dB, Double-Click: 0.0 dB)");
+    inputGainKnob.onValueChange = [this]
+    {
+        const float db = static_cast<float> (inputGainKnob.getValue());
+        audioProcessor.setInputGainDb (db);
+        triggerLcdNotification ("GLOBAL INPUT GAIN", juce::String::formatted ("%+.1f DB", db));
+    };
+    addAndMakeVisible (inputGainKnob);
 
     initTabControls();
     startTimerHz (30);
@@ -639,6 +654,7 @@ void CyberverbX1AudioProcessorEditor::handleRenameOrMovePresetClick()
         }
     }), true);
 }
+
 void CyberverbX1AudioProcessorEditor::handleDeletePresetClick()
 {
     if (! audioProcessor.isCurrentPresetSaved() || audioProcessor.isCurrentPresetFactory())
@@ -662,6 +678,7 @@ void CyberverbX1AudioProcessorEditor::handleDeletePresetClick()
             }
         }));
 }
+
 void CyberverbX1AudioProcessorEditor::handleRestoreFactoryPresetsClick() { audioProcessor.restoreFactoryPresets(); refreshPresetList(); }
 
 void CyberverbX1AudioProcessorEditor::handleFlushClick()
@@ -669,7 +686,6 @@ void CyberverbX1AudioProcessorEditor::handleFlushClick()
     audioProcessor.flushAudioTails();
     smoothedLevelL = smoothedLevelR = peakHoldL = peakHoldR = 0.0f;
     smoothedInL = smoothedInR = peakHoldInL = peakHoldInR = 0.0f;
-    smoothedLevelL = smoothedLevelR = peakHoldL = peakHoldR = 0.0f;
     triggerLcdNotification ("BUFFER FLUSH", "ALL TAILS CLEARED");
 }
 
@@ -693,7 +709,11 @@ void CyberverbX1AudioProcessorEditor::timerCallback()
 
     if (showLcdNotify && lcdNotifyTicks > 0 && ! keypadActive)
         if (--lcdNotifyTicks == 0) showLcdNotify = false;
-    
+
+    const float currentInDb = audioProcessor.getInputGainDb();
+    if (! inputGainKnob.isMouseButtonDown() && std::abs (static_cast<float> (inputGainKnob.getValue()) - currentInDb) > 0.05f)
+        inputGainKnob.setValue (currentInDb, juce::dontSendNotification);
+
     const float inL = audioProcessor.consumeInputPeakLeft();
     const float inR = audioProcessor.consumeInputPeakRight();
     smoothedInL = (inL > smoothedInL) ? inL : (smoothedInL * 0.84f);
@@ -840,6 +860,15 @@ void CyberverbX1AudioProcessorEditor::resized()
 
     bottomStripBounds = juce::Rectangle<float> (0.2661f * w, 0.9016f * h, (0.9113f - 0.2661f) * w, (0.9481f - 0.9016f) * h);
 
+    {
+        auto stripArea = bottomStripBounds.reduced (6.0f, 3.0f);
+        const float totalW = stripArea.getWidth();
+        stripArea.removeFromLeft (totalW * 0.19f); // Sektion 1 überspringen
+        auto sec2 = stripArea.removeFromLeft (totalW * 0.38f).reduced (6.0f, 1.0f);
+        const float knobSize = sec2.getHeight();
+        inputGainKnob.setBounds (sec2.removeFromLeft (knobSize).toNearestInt());
+    }
+
     // Top-Bar
     presetBox.setBounds (juce::roundToInt (0.3600f * w), juce::roundToInt (0.0100f * h),
                          juce::roundToInt (0.2365f * w), juce::roundToInt (0.0390f * h));
@@ -876,7 +905,7 @@ void CyberverbX1AudioProcessorEditor::resized()
         matrixButtons[static_cast<size_t> (col + 4)].setBounds (juce::roundToInt (cx - matBtnW * 0.5f), juce::roundToInt (0.8190f * h - matBtnH * 0.5f), juce::roundToInt (matBtnW), juce::roundToInt (matBtnH));
     }
 
-    // 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, SYSTEM)
+    // 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, TAILS)
     constexpr float sysBtnX[4] = { 0.0988f, 0.1536f, 0.2083f, 0.2637f };
     const float sysBtnW = 0.044f * w, sysBtnH = 0.046f * h;
     for (int i = 0; i < 4; ++i)
@@ -937,9 +966,7 @@ void CyberverbX1AudioProcessorEditor::resized()
     // Tab 1: ROUTING
     routingControls.sysModeBox.setBounds (juce::roundToInt (leftPx + 8.0f), juce::roundToInt (panelY + 0.042f * h),
                                           juce::roundToInt (panelW * 0.48f), juce::roundToInt (0.032f * h));
-    place4KnobsRow (leftPx,  panelY + 0.195f * h, routingControls.splitFreqKnob, routingControls.driveKnob, routingControls.crossFeedKnob, routingControls.duckAmtKnob);
     place4KnobsRow (rightPx, panelY + 0.195f * h, routingControls.duckAmtKnob, routingControls.duckRelKnob, routingControls.gateThrKnob, routingControls.gateRelKnob);
-    // Korrektur: 3 Regler links (Split, Drive, CrossFeed) + 4 Regler rechts (DuckAmt, DuckRel, GateThr, GateRel)
     for (int c = 0; c < 3; ++c)
     {
         juce::Slider* k[3] = { &routingControls.splitFreqKnob, &routingControls.driveKnob, &routingControls.crossFeedKnob };
@@ -1005,22 +1032,10 @@ void CyberverbX1AudioProcessorEditor::resized()
 
 void CyberverbX1AudioProcessorEditor::mouseDown (const juce::MouseEvent& event)
 {
-    /*
-    if (event.mods.isLeftButtonDown() && scopeClickArea.contains (event.position))
-    {
-        bottomStripMode = static_cast<BottomStripMode> ((static_cast<int> (bottomStripMode) + 1) % 2);
-        repaint (bottomStripBounds.toNearestInt().expanded (2));
-        return;
-    }
-    */
-
     if (event.mods.isRightButtonDown())
     {
-        //const float relX = event.position.x / static_cast<float> (getWidth());
-        //const float relY = event.position.y / static_cast<float> (getHeight());
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon,
             "About CyberverbX1",
-            //juce::String::formatted ("Pixel: %d, %d\nRelativ: %.4ff, %.4ff", event.x, event.y, relX, relY));
-            juce::String::formatted ("CyberverbX1 Develeopment Release"));
+            juce::String::formatted ("CyberverbX1 Development Release"));
     }
 }

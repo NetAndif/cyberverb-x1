@@ -183,7 +183,7 @@ public:
     bool isCurrentPresetSaved() const noexcept    { return currentPresetIsSaved; }
     bool isCurrentPresetFactory() const noexcept  { return currentPresetIsFactory; }
 
-    // Globale System-Flags (UI-gesteuert & gespeichert)
+    // Globale System-Flags & Trims (UI-gesteuert, preset-unabhängig & im DAW-Projekt gespeichert)
     void setMixLockEnabled (bool b) noexcept { mixLockEnabled.store (b, std::memory_order_release); }
     bool isMixLockEnabled() const noexcept   { return mixLockEnabled.load (std::memory_order_acquire); }
 
@@ -198,6 +198,9 @@ public:
 
     void setMuteInEnabled (bool b) noexcept { muteInEnabled.store (b, std::memory_order_release); }
     bool isMuteInEnabled() const noexcept   { return muteInEnabled.load (std::memory_order_acquire); }
+
+    void setInputGainDb (float db) noexcept { inputGainDb.store (juce::jlimit (-24.0f, 12.0f, db), std::memory_order_release); }
+    float getInputGainDb() const noexcept   { return inputGainDb.load (std::memory_order_acquire); }
 
     // Telemetrie für UI
     float consumeInputPeakLeft() noexcept  { return inputPeakL.exchange (0.0f); }
@@ -349,6 +352,7 @@ private:
     std::atomic<bool> tailsEnabled      { true };
     std::atomic<bool> linkABEnabled     { false };
     std::atomic<bool> muteInEnabled     { false };
+    std::atomic<float> inputGainDb      { 0.0f };
 
     std::atomic<double> currentSampleRateHz { 44100.0 };
     std::atomic<float>  currentBpm          { 120.0f };

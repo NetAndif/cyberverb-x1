@@ -156,9 +156,9 @@ private:
     bool keypadNegative = false;
     bool keypadActive   = false;
 
-    // 8 Matrix-Buttons (ON A, ON B, SOLO A, SOLO B, COPY A>B, SWAP A/B, FREEZE, RAND)
+    // 8 Matrix-Buttons (ON A, ON B, LINK A/B, MUTE IN, COPY A>B, SWAP A/B, FREEZE, RAND)
     std::array<juce::TextButton, 8> matrixButtons;
-    // 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, SYSTEM)
+    // 4 System-Buttons links (BYPASS, MIX LOCK, SYNC, TAILS)
     std::array<juce::TextButton, 4> systemButtons;
 
     // 10 rechte Drehregler: [0] = OUTPUT, [1] = WIDTH, [2..9] = DECAY A/B, SIZE A/B, DAMP A/B, DLY FEED A/B
@@ -182,9 +182,8 @@ private:
     bool showLcdNotify = false;
     int lcdNotifyTicks = 0;
 
-    // BottomStripMode bottomStripMode = BottomStripMode::Oscilloscope;
     juce::Rectangle<float> bottomStripBounds;
-    // juce::Rectangle<float> scopeClickArea;
+    juce::Slider inputGainKnob;
     float smoothedLevelL   = 0.0f;
     float smoothedLevelR   = 0.0f;
     float peakHoldL        = 0.0f;

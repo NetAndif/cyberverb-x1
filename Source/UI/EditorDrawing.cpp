@@ -184,8 +184,8 @@ void CyberverbX1AudioProcessorEditor::drawBottomStatusStrip (juce::Graphics& g, 
         g.drawVerticalLine (juce::roundToInt (x), top + 2.0f, bottom - 2.0f);
     };
 
-    // Sektion 1 (22%): Routing & Mix-Lock Status
-    auto sec1 = area.removeFromLeft (totalW * 0.22f);
+    // Sektion 1 (19%): Routing & Mix-Lock Status
+    auto sec1 = area.removeFromLeft (totalW * 0.19f);
     drawDivider (sec1.getRight(), area.getY(), area.getBottom());
     sec1.removeFromRight (6.0f);
 
@@ -247,17 +247,29 @@ void CyberverbX1AudioProcessorEditor::drawBottomStatusStrip (juce::Graphics& g, 
         drawSingleBar (box,    "R", lvlR, holdR);
     };
 
-    // Sektion 2 (30%): INPUT L/R Meter
-    auto sec2 = area.removeFromLeft (totalW * 0.30f);
+    // Sektion 2 (38%): Globaler IN GAIN Drehregler + Wert + INPUT L/R Meter
+    auto sec2 = area.removeFromLeft (totalW * 0.38f);
     drawDivider (sec2.getRight(), area.getY(), area.getBottom());
-    drawStereoMeterBlock (sec2.reduced (6.0f, 1.0f), "IN", colA, smoothedInL, peakHoldInL, smoothedInR, peakHoldInR);
+    auto sec2Inner = sec2.reduced (6.0f, 1.0f);
 
-    // Sektion 3 (30%): OUTPUT L/R Meter
-    auto sec3 = area.removeFromLeft (totalW * 0.30f);
+    const float knobSize = sec2Inner.getHeight();
+    sec2Inner.removeFromLeft (knobSize + 4.0f); // Platz für inputGainKnob
+
+    const float inDb = audioProcessor.getInputGainDb();
+    auto valRect = sec2Inner.removeFromLeft (46.0f);
+    g.setColour (std::abs (inDb) > 0.05f ? colB : colA);
+    g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+    g.drawText (juce::String::formatted ("%+.1fdB", inDb), valRect, juce::Justification::centredLeft, true);
+
+    sec2Inner.removeFromLeft (4.0f);
+    drawStereoMeterBlock (sec2Inner, "IN", colA, smoothedInL, peakHoldInL, smoothedInR, peakHoldInR);
+
+    // Sektion 3 (28%): OUTPUT L/R Meter
+    auto sec3 = area.removeFromLeft (totalW * 0.28f);
     drawDivider (sec3.getRight(), area.getY(), area.getBottom());
     drawStereoMeterBlock (sec3.reduced (6.0f, 1.0f), "OUT", colB, smoothedLevelL, peakHoldL, smoothedLevelR, peakHoldR);
 
-    // Sektion 4 (Rest 18%): Sample Rate & DSP Status
+    // Sektion 4 (Rest 15%): Sample Rate & DSP Status
     auto sec4 = area.withTrimmedLeft (6.0f);
     g.setColour (colA);
     g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
