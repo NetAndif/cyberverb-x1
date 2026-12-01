@@ -3,6 +3,378 @@
 #include "BinaryData.h"
 #include <cmath>
 
+// ==============================================================================
+// Modulated 8x8 FDN Reverb Engine inkl. Stereo Early Reflections
+// ==============================================================================
+void CyberverbX1AudioProcessor::ModulatedFdnReverb::prepare (double sr)
+{
+    sampleRate = juce::jmax (8000.0, sr);
+    const double scale = sampleRate / 44100.0;
+
+    earlyReflections.allocate (juce::roundToInt (0.085 * sampleRate));
+
+    constexpr int baseDiffL[numDiffusers] = { 149, 233, 379, 547 };
+    constexpr int baseDiffR[numDiffusers] = { 163, 251, 401, 571 };
+
+    for (int d = 0; d < numDiffusers; ++d)
+    {
+        const auto idx = static_cast<size_t> (d);
+        const int lenL = juce::jmax (8, juce::roundToInt (baseDiffL[d] * scale));
+        const int lenR = juce::jmax (8, juce::roundToInt (baseDiffR[d] * scale));
+        diffusers[idx].allocate (juce::jmax (lenL, lenR));
+        diffusers[idx].lengthL = lenL;
+        diffusers[idx].lengthR = lenR;
+    }
+
+    constexpr float baseDelays[numChannels] = {
+        1187.0f, 1361.0f, 1559.0f, 1777.0f,
+        2011.0f, 2267.0f, 2539.0f, 2833.0f
+    };
+
+    const int minTankSamples = juce::roundToInt (0.30 * sampleRate) + 128;
+    tankStride = nextPowerOfTwo (minTankSamples);
+    tankMask   = tankStride - 1;
+    flatTankBuf.assign (static_cast<size_t> (numChannels * tankStride), 0.0f);
+
+    for (int c = 0; c < numChannels; ++c)
+    {
+        const auto idx = static_cast<size_t> (c);
+        tankWritePos[idx]    = 0;
+        smoothedDelays[idx]  = baseDelays[c] * static_cast<float> (scale) * 0.85f;
+        dampFilterState[idx] = 0.0f;
+        dcBlockX1[idx]       = 0.0f;
+        dcBlockY1[idx]       = 0.0f;
+        lfoPhase[idx]        = static_cast<float> (c) / static_cast<float> (numChannels);
+    }
+
+    shimmerShifter.allocate (juce::roundToInt (0.075 * sampleRate));
+    bloomEnvelope = 0.0f;
+}
+
+void CyberverbX1AudioProcessor::ModulatedFdnReverb::reset()
+{
+    earlyReflections.reset();
+
+    for (auto& d : diffusers)
+        d.reset();
+
+    std::fill (flatTankBuf.begin(), flatTankBuf.end(), 0.0f);
+
+    for (int c = 0; c < numChannels; ++c)
+    {
+        const auto idx = static_cast<size_t> (c);
+        tankWritePos[idx]    = 0;
+        dampFilterState[idx] = 0.0f;
+        dcBlockX1[idx]       = 0.0f;
+        dcBlockY1[idx]       = 0.0f;
+    }
+
+    shimmerShifter.reset();
+    bloomEnvelope = 0.0f;
+}
+
+void CyberverbX1AudioProcessor::ModulatedFdnReverb::processBlock (
+    juce::AudioBuffer<float>& buffer,
+    int spaceIndex,
+    int algoIndex,
+    float decaySeconds,
+    float sizeNorm,
+    float dampNorm,
+    float diffuseOrShimmerNorm,
+    float modDepthNorm,
+    bool freeze)
+{
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0 || flatTankBuf.empty())
+        return;
+
+    const float sr      = static_cast<float> (sampleRate);
+    const float srScale = sr / 44100.0f;
+
+    constexpr float baseDelays[numChannels] = {
+        1187.0f, 1361.0f, 1559.0f, 1777.0f,
+        2011.0f, 2267.0f, 2539.0f, 2833.0f
+    };
+
+    float sizeScale      = juce::jmap (sizeNorm, 0.42f, 1.48f);
+    float decayScale     = 1.0f;
+    float diffuserGain   = juce::jmap (diffuseOrShimmerNorm, 0.12f, 0.62f);
+    float erMixLevel     = 0.42f; // Anteil der Erstreflexionen für Raum-Einbettung
+    float shimmerAmt     = 0.0f;
+    float modRateHz      = 0.55f;
+    float modExcursion   = modDepthNorm * 12.0f * srScale;
+    float effDamp        = dampNorm;
+    bool  isReverseBloom = false;
+    bool  isSpring       = false;
+
+    if (spaceIndex == 0)
+    {
+        switch (algoIndex)
+        {
+            case 0: // Plate
+                sizeScale    *= 0.80f;
+                diffuserGain  = juce::jmap (diffuseOrShimmerNorm, 0.38f, 0.65f);
+                erMixLevel    = 0.32f;
+                modRateHz     = 0.72f;
+                effDamp       = dampNorm * 0.78f;
+                break;
+            case 1: // Room
+                sizeScale    *= 0.54f;
+                decayScale    = 0.72f;
+                diffuserGain  = juce::jmap (diffuseOrShimmerNorm, 0.16f, 0.55f);
+                erMixLevel    = 0.65f; // Starke Erstreflexionen im Room
+                modRateHz     = 0.40f;
+                break;
+            case 2: // Hall
+                sizeScale    *= 1.22f;
+                diffuserGain  = juce::jmap (diffuseOrShimmerNorm, 0.30f, 0.64f);
+                erMixLevel    = 0.52f;
+                modRateHz     = 0.48f;
+                break;
+            case 3: // Chamber
+                sizeScale    *= 0.70f;
+                decayScale    = 0.88f;
+                erMixLevel    = 0.58f;
+                modRateHz     = 0.60f;
+                break;
+            case 4: // Vintage Spring
+                sizeScale    *= 0.48f;
+                decayScale    = 0.85f;
+                diffuserGain  = juce::jmap (diffuseOrShimmerNorm, 0.48f, 0.66f);
+                erMixLevel    = 0.25f;
+                modRateHz     = 1.55f;
+                modExcursion *= 1.25f;
+                isSpring      = true;
+                break;
+            default:
+                break;
+        }
+    }
+    else
+    {
+        diffuserGain = 0.58f;
+        switch (algoIndex)
+        {
+            case 0: // Shimmer Cloud
+                sizeScale   *= 1.18f;
+                shimmerAmt   = diffuseOrShimmerNorm * 0.17f;
+                erMixLevel   = 0.34f;
+                modRateHz    = 0.52f;
+                modExcursion = juce::jmax (modExcursion, 4.5f * srScale);
+                break;
+            case 1: // Cyber Hall
+                sizeScale    *= 1.30f;
+                shimmerAmt    = diffuseOrShimmerNorm * 0.06f;
+                erMixLevel    = 0.48f;
+                modRateHz     = 0.68f;
+                modExcursion *= 1.25f;
+                effDamp       = dampNorm * 0.72f;
+                break;
+            case 2: // Granular Mist
+                sizeScale   *= 1.14f;
+                diffuserGain = juce::jmap (diffuseOrShimmerNorm, 0.45f, 0.66f);
+                erMixLevel   = 0.38f;
+                modRateHz    = 1.10f;
+                modExcursion = juce::jmax (modExcursion, 7.0f * srScale);
+                break;
+            case 3: // Dark Void
+                sizeScale   *= 1.44f;
+                decayScale   = 1.12f;
+                erMixLevel   = 0.28f;
+                effDamp      = juce::jlimit (0.35f, 0.96f, 0.45f + dampNorm * 0.50f);
+                modRateHz    = 0.28f;
+                break;
+            case 4: // Reverse Bloom
+                sizeScale     *= 1.16f;
+                diffuserGain   = juce::jmap (diffuseOrShimmerNorm, 0.42f, 0.65f);
+                erMixLevel     = 0.20f;
+                isReverseBloom = true;
+                modRateHz      = 0.45f;
+                break;
+            default:
+                break;
+        }
+    }
+
+    // Early-Reflection-Taps (4 ms - 36 ms, skaliert mit SIZE)
+    const float erScale = juce::jlimit (0.45f, 1.55f, sizeScale);
+    constexpr float baseErMsL[numErTaps] = { 5.2f, 11.8f, 19.4f, 28.7f };
+    constexpr float baseErMsR[numErTaps] = { 6.7f, 13.5f, 22.1f, 32.3f };
+    std::array<int, numErTaps> erTapsL {}, erTapsR {};
+    for (int t = 0; t < numErTaps; ++t)
+    {
+        const auto idx = static_cast<size_t> (t);
+        erTapsL[idx] = juce::jlimit (4, earlyReflections.mask - 4, juce::roundToInt (baseErMsL[t] * 0.001f * sr * erScale));
+        erTapsR[idx] = juce::jlimit (4, earlyReflections.mask - 4, juce::roundToInt (baseErMsR[t] * 0.001f * sr * erScale));
+    }
+
+    const float effDecay    = juce::jmax (0.12f, decaySeconds * decayScale);
+    const float dampCutHz   = juce::jmap (juce::jlimit (0.0f, 1.0f, effDamp), 14500.0f, 950.0f);
+    const float dampCoeff   = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * dampCutHz / sr);
+    const float erDampCoeff = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * juce::jmap (effDamp, 11000.0f, 2200.0f) / sr);
+    const float springHpC   = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * 260.0f / sr);
+    const float delaySmooth = 1.0f - std::exp (-1.0f / (0.025f * sr));
+
+    const float maxAllowedDelay = static_cast<float> (tankStride - 32);
+    std::array<float, numChannels> targetDelays {};
+    std::array<float, numChannels> channelGains {};
+    std::array<float, numChannels> lfoInc {};
+
+    for (int c = 0; c < numChannels; ++c)
+    {
+        const auto idx = static_cast<size_t> (c);
+        const float dSamples = juce::jlimit (32.0f, maxAllowedDelay, baseDelays[c] * srScale * sizeScale);
+        targetDelays[idx] = dSamples;
+
+        if (freeze)
+        {
+            channelGains[idx] = 0.9992f;
+        }
+        else
+        {
+            const float delaySec = dSamples / sr;
+            const float rt60Gain = std::pow (10.0f, (-3.0f * delaySec) / effDecay);
+            const float maxGain  = (shimmerAmt > 0.001f) ? (0.985f - shimmerAmt * 0.45f) : 0.994f;
+            channelGains[idx]    = juce::jlimit (0.0f, maxGain, rt60Gain);
+        }
+
+        const float detune = 0.82f + 0.05f * static_cast<float> (c);
+        lfoInc[idx] = (modRateHz * detune) / sr;
+    }
+
+    const float grainLen    = juce::jlimit (128.0f, static_cast<float> (shimmerShifter.mask - 8), 0.052f * sr);
+    const float invGrainLen = 1.0f / grainLen;
+    const float bloomAtk    = 1.0f - std::exp (-1.0f / (0.14f * sr));
+    const float bloomRel    = 1.0f - std::exp (-1.0f / (0.35f * sr));
+
+    auto* leftPtr  = buffer.getWritePointer (0);
+    auto* rightPtr = buffer.getWritePointer (1);
+    float* tankRaw = flatTankBuf.data();
+    const int ringLen = tankMask + 1;
+
+    constexpr float invSqrt8 = 0.35355339f;
+    const float inInject = freeze ? 0.0f : 0.34f;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float rawInL = freeze ? 0.0f : leftPtr[i];
+        const float rawInR = freeze ? 0.0f : rightPtr[i];
+
+        // 0. Diskrete Stereo Early Reflections erzeugen (verankert das Dry-Signal im Raum)
+        float erL = 0.0f, erR = 0.0f;
+        earlyReflections.process (rawInL, rawInR, erTapsL, erTapsR, erDampCoeff, erL, erR);
+
+        // Input + leichtes Early-Reflection-Futter in die Allpass-Diffusoren schicken
+        float inL = rawInL + erL * 0.25f;
+        float inR = rawInR + erR * 0.25f;
+
+        // 1. 4-stufige Input-Allpass-Diffusor-Kaskade
+        for (int d = 0; d < numDiffusers; ++d)
+            diffusers[static_cast<size_t> (d)].process (inL, inR, diffuserGain);
+
+        // 2. 8 modulierte Delay-Kanäle auslesen
+        std::array<float, numChannels> dOut {};
+        for (int c = 0; c < numChannels; ++c)
+        {
+            const auto idx = static_cast<size_t> (c);
+            smoothedDelays[idx] += delaySmooth * (targetDelays[idx] - smoothedDelays[idx]);
+
+            lfoPhase[idx] += lfoInc[idx];
+            if (lfoPhase[idx] >= 1.0f)
+                lfoPhase[idx] -= 1.0f;
+
+            const float modOffset = fastSin01 (lfoPhase[idx]) * modExcursion;
+            const float readDelay = juce::jlimit (4.0f, maxAllowedDelay, smoothedDelays[idx] + modOffset);
+
+            const float rPos = static_cast<float> (tankWritePos[idx] + ringLen) - readDelay;
+            const int i0     = static_cast<int> (rPos);
+            const float frac = rPos - static_cast<float> (i0);
+
+            const float* chBuf = tankRaw + (c * tankStride);
+            const float raw = chBuf[i0 & tankMask] * (1.0f - frac)
+                            + chBuf[(i0 + 1) & tankMask] * frac;
+
+            dampFilterState[idx] += dampCoeff * (raw - dampFilterState[idx]);
+            float filtered = dampFilterState[idx];
+
+            if (isSpring)
+            {
+                const float dc = filtered - dcBlockX1[idx] + (1.0f - springHpC) * dcBlockY1[idx];
+                dcBlockX1[idx] = filtered;
+                dcBlockY1[idx] = dc;
+                filtered = dc;
+            }
+            else
+            {
+                const float dc = filtered - dcBlockX1[idx] + 0.9975f * dcBlockY1[idx];
+                dcBlockX1[idx] = filtered;
+                dcBlockY1[idx] = dc;
+                filtered = dc;
+            }
+
+            dOut[idx] = filtered * channelGains[idx];
+        }
+
+        // 3. Stabiler Echtzeit-Oktav-Shimmer (Space B)
+        float shimL = 0.0f, shimR = 0.0f;
+        if (shimmerAmt > 0.0005f)
+        {
+            const float tapL = 0.35f * (dOut[0] + dOut[2]);
+            const float tapR = 0.35f * (dOut[1] + dOut[3]);
+            shimmerShifter.process (tapL, tapR, shimL, shimR, grainLen, invGrainLen);
+            shimL *= shimmerAmt;
+            shimR *= shimmerAmt;
+        }
+
+        // 4. Orthogonale 8x8 Hadamard-Mischmatrix
+        float h0 = dOut[0] + dOut[1], h1 = dOut[0] - dOut[1];
+        float h2 = dOut[2] + dOut[3], h3 = dOut[2] - dOut[3];
+        float h4 = dOut[4] + dOut[5], h5 = dOut[4] - dOut[5];
+        float h6 = dOut[6] + dOut[7], h7 = dOut[6] - dOut[7];
+
+        float s0 = h0 + h2, s1 = h1 + h3, s2 = h0 - h2, s3 = h1 - h3;
+        float s4 = h4 + h6, s5 = h5 + h7, s6 = h4 - h6, s7 = h5 - h7;
+
+        const float mixed[numChannels] = {
+            (s0 + s4) * invSqrt8, (s1 + s5) * invSqrt8,
+            (s2 + s6) * invSqrt8, (s3 + s7) * invSqrt8,
+            (s0 - s4) * invSqrt8, (s1 - s5) * invSqrt8,
+            (s2 - s6) * invSqrt8, (s3 - s7) * invSqrt8
+        };
+
+        for (int c = 0; c < numChannels; ++c)
+        {
+            const auto idx = static_cast<size_t> (c);
+            const float chIn = (c % 2 == 0) ? (inL * inInject + shimL) : (inR * inInject + shimR);
+            const float nextSample = fastSoftLimit (mixed[c] + chIn);
+
+            float* chBuf = tankRaw + (c * tankStride);
+            chBuf[tankWritePos[idx]] = nextSample;
+            tankWritePos[idx] = (tankWritePos[idx] + 1) & tankMask;
+        }
+
+        // 5. Dekorrelierter Stereo-Abgriff + Early Reflections für "Aus-einem-Guss"-Verschmelzung
+        float outL = 0.42f * (dOut[0] + dOut[2] - dOut[4] + dOut[6]) + erL * erMixLevel;
+        float outR = 0.42f * (dOut[1] - dOut[3] + dOut[5] + dOut[7]) + erR * erMixLevel;
+
+        if (isReverseBloom)
+        {
+            const float inEnv  = std::abs (rawInL) + std::abs (rawInR);
+            const float target = (inEnv > 0.002f) ? 1.0f : 0.0f;
+            bloomEnvelope += ((target > bloomEnvelope) ? bloomAtk : bloomRel) * (target - bloomEnvelope);
+            const float bloomScalar = juce::jmap (diffuseOrShimmerNorm, 1.0f, 0.18f + 0.82f * (1.0f - bloomEnvelope * 0.75f));
+            outL *= bloomScalar;
+            outR *= bloomScalar;
+        }
+
+        leftPtr[i]  = outL;
+        rightPtr[i] = outR;
+    }
+}
+
+// ==============================================================================
+// SpaceDspUnit
+// ==============================================================================
 void CyberverbX1AudioProcessor::SpaceDspUnit::prepare (const juce::dsp::ProcessSpec& spec)
 {
     dlyLineL.prepare (spec);
@@ -15,7 +387,7 @@ void CyberverbX1AudioProcessor::SpaceDspUnit::prepare (const juce::dsp::ProcessS
     dlyToneFilterL.setType (juce::dsp::StateVariableTPTFilterType::lowpass);
     dlyToneFilterR.setType (juce::dsp::StateVariableTPTFilterType::lowpass);
 
-    reverb.prepare (spec);
+    fdnReverb.prepare (spec.sampleRate);
     reset();
 }
 
@@ -27,7 +399,7 @@ void CyberverbX1AudioProcessor::SpaceDspUnit::reset()
     preDlyR.reset();
     dlyToneFilterL.reset();
     dlyToneFilterR.reset();
-    reverb.reset();
+    fdnReverb.reset();
     fbStateL = 0.0f;
     fbStateR = 0.0f;
     modPhase = 0.0f;
@@ -303,6 +675,9 @@ void CyberverbX1AudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     wetEqMid2.prepare (spec);
     wetEqHigh.prepare (spec);
     updateWetEqFilters();
+
+    dryAirStateL = 0.0f;
+    dryAirStateR = 0.0f;
 }
 
 void CyberverbX1AudioProcessor::releaseResources() {}
@@ -337,6 +712,7 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         for (auto& sp : dspSpaces)
             sp.reset();
         crossFbAtoB = crossFbBtoA = 0.0f;
+        dryAirStateL = dryAirStateR = 0.0f;
     }
 
     if (auto* ph = getPlayHead())
@@ -344,7 +720,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             if (auto bpm = pos->getBpm())
                 currentBpm.store (static_cast<float> (*bpm));
 
-    // MIDI Learn & Relative/Absolute CC-Steuerung für die 8 rechten Performance-Regler
     const char* assignParamIDs[numAssignKnobs] = {
         "a_rev_decay", "b_rev_decay",
         "a_rev_size",  "b_rev_size",
@@ -450,7 +825,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const bool tailsOn    = tailsEnabled.load (std::memory_order_acquire);
     const bool muteInput  = muteInEnabled.load (std::memory_order_acquire) || (isBypassed && tailsOn);
 
-    // Bei hartem Bypass (TAILS = OFF) sofort durchschleifen
     if (isBypassed && ! tailsOn)
         return;
 
@@ -459,7 +833,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const bool synced = globalSyncEnabled.load (std::memory_order_acquire);
     const bool freeze = (params.freeze->load() > 0.5f);
 
-    // LFOs & Envelope Follower pro Block updaten
     const float blockSec = static_cast<float> (numSamples) / sr;
     lfo1Phase = std::fmod (lfo1Phase + params.lfo1Rate->load() * blockSec, 1.0f);
     lfo2Phase = std::fmod (lfo2Phase + params.lfo2Rate->load() * blockSec, 1.0f);
@@ -468,11 +841,11 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     {
         switch (shape)
         {
-            case 0: return std::sin (ph * juce::MathConstants<float>::twoPi);
+            case 0: return ModulatedFdnReverb::fastSin01 (ph);
             case 1: return 1.0f - 4.0f * std::abs (std::round (ph - 0.25f) - (ph - 0.25f));
             case 2: return 2.0f * ph - 1.0f;
             case 3: return (ph < 0.5f) ? 1.0f : -1.0f;
-            default: return std::sin (ph * juce::MathConstants<float>::twoPi);
+            default: return ModulatedFdnReverb::fastSin01 (ph);
         }
     };
 
@@ -488,7 +861,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     envFollowerState += envCoeff * (envTarget - envFollowerState);
     liveEnvFollowerOut.store (envFollowerState, std::memory_order_relaxed);
 
-    // Mod Matrix auswerten
     float modMorph = 0.0f, modWidth = 0.0f;
     std::array<float, 2> modDlyTime { 0.0f, 0.0f };
     std::array<float, 2> modDlyFeed { 0.0f, 0.0f };
@@ -534,7 +906,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const float effMorph = juce::jlimit (0.0f, 1.0f, baseMorph + modMorph);
     liveEffectiveMorph.store (effMorph, std::memory_order_relaxed);
 
-    // Space-Parameter vorbereiten
     constexpr float syncBeats[7] = { 0.25f, 0.75f, 0.5f, 1.0f, 1.5f, 2.0f, 4.0f };
     std::array<float, 2> dlySamplesL {}, dlySamplesR {}, dlyFb {}, dlyRevMix {};
     std::array<int, 2>   dlyModes {};
@@ -558,9 +929,8 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
 
         dlyModes[s]    = static_cast<int> (sp.dlyMode->load());
         dlySamplesL[s] = (timeMs * 0.001f) * sr;
-        dlySamplesR[s] = (dlyModes[s] == 3) ? (dlySamplesL[s] * 0.75f) : dlySamplesL[s]; // Dual-Tap Offset
+        dlySamplesR[s] = (dlyModes[s] == 3) ? (dlySamplesL[s] * 0.75f) : dlySamplesL[s];
 
-        // Feedback-Deckelung: Effektives Gesamt-Feedback inkl. Cross-Feedback sicher unter 0.96 halten
         const float rawFb     = sp.dlyFeed->load() + modDlyFeed[s];
         const float maxSafeFb = juce::jmax (0.45f, 0.96f - crossFb * 0.22f);
         dlyFb[s]              = freeze ? 0.992f : juce::jlimit (0.0f, maxSafeFb, rawFb);
@@ -569,28 +939,12 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         const float toneCut = juce::jmap (sp.dlyTone->load(), 450.0f, 16000.0f);
         dsp.dlyToneFilterL.setCutoffFrequency (toneCut);
         dsp.dlyToneFilterR.setCutoffFrequency (toneCut);
-
-        juce::Reverb::Parameters revP;
-        const float decaySec = juce::jlimit (0.1f, 25.0f, sp.revDecay->load() + modDecay[s]);
-        // Sanfterer Anstieg von roomSize + Mindest-Damping bei langen Decays gegen metallisches Ringing
-        const float baseRoom = 0.24f + std::sqrt (decaySec / 25.0f) * 0.56f + sp.revSize->load() * 0.14f + modSize[s] * 0.08f;
-        revP.roomSize   = freeze ? 0.99f : juce::jlimit (0.05f, 0.955f, baseRoom);
-
-        const float minSafeDamp = juce::jmap (juce::jlimit (0.0f, 1.0f, decaySec / 25.0f), 0.12f, 0.34f);
-        revP.damping    = juce::jmax (sp.revDamp->load(), minSafeDamp);
-        revP.wetLevel   = 1.0f;
-        revP.dryLevel   = 0.0f;
-        revP.width      = 1.0f;
-        revP.freezeMode = freeze ? 1.0f : 0.0f;
-        dsp.reverb.setParameters (revP);
     }
 
-    // Dry-Kopie für Wet-Processing und Blending anlegen
     juce::AudioBuffer<float> dryBuffer (2, numSamples);
     dryBuffer.copyFrom (0, 0, buffer, 0, 0, numSamples);
     dryBuffer.copyFrom (1, 0, buffer, 1, 0, numSamples);
 
-    // Bei aktivem MUTE IN (oder Bypass mit TAILS = ON) nur den Eingang in die FX-Engines kappen
     if (muteInput)
         buffer.clear();
 
@@ -602,7 +956,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const int sysMode   = static_cast<int> (params.sysMode->load());
     const float drive   = params.sysDrive->load();
 
-    // Input-Drive anwenden
     if (drive > 0.001f)
     {
         const float g = 1.0f + drive * 6.0f;
@@ -615,7 +968,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
     }
 
-    // Routing-Verteilung auf Eingang von A und B
     const float splitFreq = params.sysSplitFreq->load();
     crossoverLow.setCutoffFrequency (splitFreq);
     crossoverHigh.setCutoffFrequency (splitFreq);
@@ -625,14 +977,14 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         const float inL = buffer.getSample (0, i);
         const float inR = buffer.getSample (1, i);
 
-        if (sysMode == 3) // Mid / Side
+        if (sysMode == 3)
         {
             const float mid  = 0.5f * (inL + inR);
             const float side = 0.5f * (inL - inR);
             bufA.setSample (0, i, mid);  bufA.setSample (1, i, mid);
             bufB.setSample (0, i, side); bufB.setSample (1, i, -side);
         }
-        else if (sysMode == 4) // Band Split
+        else if (sysMode == 4)
         {
             bufA.setSample (0, i, crossoverLow.processSample (0, inL));
             bufA.setSample (1, i, crossoverLow.processSample (1, inR));
@@ -643,7 +995,7 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         {
             bufA.setSample (0, i, inL);
             bufA.setSample (1, i, inR);
-            if (sysMode == 0) // Parallel
+            if (sysMode == 0)
             {
                 bufB.setSample (0, i, inL);
                 bufB.setSample (1, i, inR);
@@ -651,18 +1003,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
     }
 
-    // Sanfter Soft-Limiter für Feedback-Schleifen (unter -3 dBFS völlig linear)
-    auto softLimitFeedback = [] (float x) noexcept -> float
-    {
-        constexpr float knee = 0.70f;
-        const float ax = std::abs (x);
-        if (ax <= knee)
-            return x;
-        const float sign = (x >= 0.0f) ? 1.0f : -1.0f;
-        return sign * (knee + (1.0f - knee) * std::tanh ((ax - knee) / (1.0f - knee)));
-    };
-
-    // Hilfsfunktion zur Berechnung einer SpaceEngine (Delay + Reverb)
     auto renderSpaceUnit = [&] (size_t s, juce::AudioBuffer<float>& ioBuf, float crossInL, float crossInR)
     {
         if (! spaceActive[s])
@@ -672,21 +1012,26 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
 
         auto& dsp = dspSpaces[s];
-        const float modDepth  = params.spaces[s].revMod->load();
-        const float preDlySmp = (params.spaces[s].revPreDly->load() * 0.001f) * sr;
+        auto& sp  = params.spaces[s];
+
+        const float modDepth  = sp.revMod->load();
+        const float preDlySmp = (sp.revPreDly->load() * 0.001f) * sr;
         const float mixRatio  = dlyRevMix[s];
 
         auto* lPtr = ioBuf.getWritePointer (0);
         auto* rPtr = ioBuf.getWritePointer (1);
 
-        const float safeCrossL = softLimitFeedback (crossInL) * 0.22f;
-        const float safeCrossR = softLimitFeedback (crossInR) * 0.22f;
+        const float safeCrossL = ModulatedFdnReverb::fastSoftLimit (crossInL) * 0.22f;
+        const float safeCrossR = ModulatedFdnReverb::fastSoftLimit (crossInR) * 0.22f;
+        const float modInc     = 0.7f / sr;
 
-        // 1. Stereo-Delay + Pre-Delay
         for (int i = 0; i < numSamples; ++i)
         {
-            dsp.modPhase = std::fmod (dsp.modPhase + (0.7f / sr), 1.0f);
-            const float wobble = std::sin (dsp.modPhase * juce::MathConstants<float>::twoPi) * modDepth * 6.0f;
+            dsp.modPhase += modInc;
+            if (dsp.modPhase >= 1.0f)
+                dsp.modPhase -= 1.0f;
+
+            const float wobble = ModulatedFdnReverb::fastSin01 (dsp.modPhase) * modDepth * 4.5f;
 
             const float dL = dsp.dlyLineL.popSample (0, juce::jmax (1.0f, dlySamplesL[s] + wobble));
             const float dR = dsp.dlyLineR.popSample (1, juce::jmax (1.0f, dlySamplesR[s] - wobble));
@@ -694,35 +1039,33 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             float filtL = dsp.dlyToneFilterL.processSample (0, dL);
             float filtR = dsp.dlyToneFilterR.processSample (1, dR);
 
-            if (dlyModes[s] == 2) // Tape Saturation
+            if (dlyModes[s] == 2)
             {
-                filtL = std::tanh (filtL * 1.4f);
-                filtR = std::tanh (filtR * 1.4f);
+                filtL = ModulatedFdnReverb::fastSoftLimit (filtL * 1.35f);
+                filtR = ModulatedFdnReverb::fastSoftLimit (filtR * 1.35f);
             }
             else
             {
-                // Transparente Soft-Limit-Sicherung in der Feedback-Schleife
-                filtL = softLimitFeedback (filtL);
-                filtR = softLimitFeedback (filtR);
+                filtL = ModulatedFdnReverb::fastSoftLimit (filtL);
+                filtR = ModulatedFdnReverb::fastSoftLimit (filtR);
             }
 
             const float inL = lPtr[i] + safeCrossL;
             const float inR = rPtr[i] + safeCrossR;
 
-            if (dlyModes[s] == 1) // Ping-Pong
+            if (dlyModes[s] == 1)
             {
-                dsp.dlyLineL.pushSample (0, softLimitFeedback (inL + filtR * dlyFb[s]));
-                dsp.dlyLineR.pushSample (1, softLimitFeedback (inR + filtL * dlyFb[s]));
+                dsp.dlyLineL.pushSample (0, ModulatedFdnReverb::fastSoftLimit (inL + filtR * dlyFb[s]));
+                dsp.dlyLineR.pushSample (1, ModulatedFdnReverb::fastSoftLimit (inR + filtL * dlyFb[s]));
             }
             else
             {
-                dsp.dlyLineL.pushSample (0, softLimitFeedback (inL + filtL * dlyFb[s]));
-                dsp.dlyLineR.pushSample (1, softLimitFeedback (inR + filtR * dlyFb[s]));
+                dsp.dlyLineL.pushSample (0, ModulatedFdnReverb::fastSoftLimit (inL + filtL * dlyFb[s]));
+                dsp.dlyLineR.pushSample (1, ModulatedFdnReverb::fastSoftLimit (inR + filtR * dlyFb[s]));
             }
 
-            // Delay-Anteil + Signal für Reverb-Input (leichtes Headroom-Scaling bei hohem Mix)
-            const float toRevL = softLimitFeedback (inL * (1.0f - mixRatio * 0.35f) + filtL * mixRatio * 0.88f);
-            const float toRevR = softLimitFeedback (inR * (1.0f - mixRatio * 0.35f) + filtR * mixRatio * 0.88f);
+            const float toRevL = ModulatedFdnReverb::fastSoftLimit (inL * (1.0f - mixRatio * 0.35f) + filtL * mixRatio * 0.88f);
+            const float toRevR = ModulatedFdnReverb::fastSoftLimit (inR * (1.0f - mixRatio * 0.35f) + filtR * mixRatio * 0.88f);
 
             dsp.preDlyL.pushSample (0, toRevL);
             dsp.preDlyR.pushSample (1, toRevR);
@@ -734,28 +1077,31 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             dsp.fbStateR = filtR;
         }
 
-        // 2. Reverb Tank auf das Signal anwenden
-        juce::dsp::AudioBlock<float> spaceBlock (ioBuf);
-        juce::dsp::ProcessContextReplacing<float> spaceCtx (spaceBlock);
-        dsp.reverb.process (spaceCtx);
+        const int   algoIdx  = static_cast<int> (sp.revAlgo->load());
+        const float decaySec = juce::jlimit (0.1f, 25.0f, sp.revDecay->load() + modDecay[s]);
+        const float sizeNorm = juce::jlimit (0.0f, 1.0f, sp.revSize->load() + modSize[s]);
+        const float dampNorm = sp.revDamp->load();
+        const float diffShim = sp.revDiffuse->load();
 
-        // 3. Ausgang des Reverb-Tanks sanft abfangen (verhindert resonante Pegelspitzen bei Serial A > B)
-        for (int i = 0; i < numSamples; ++i)
-        {
-            lPtr[i] = softLimitFeedback (lPtr[i] * 0.90f);
-            rPtr[i] = softLimitFeedback (rPtr[i] * 0.90f);
-        }
+        dsp.fdnReverb.processBlock (ioBuf,
+                                    static_cast<int> (s),
+                                    algoIdx,
+                                    decaySec,
+                                    sizeNorm,
+                                    dampNorm,
+                                    diffShim,
+                                    modDepth,
+                                    freeze);
     };
 
-    // Routing-Reihenfolge ausführen
-    if (sysMode == 1) // Serial A -> B
+    if (sysMode == 1)
     {
         renderSpaceUnit (0, bufA, crossFbBtoA * crossFb, crossFbBtoA * crossFb);
         bufB.copyFrom (0, 0, bufA, 0, 0, numSamples);
         bufB.copyFrom (1, 0, bufA, 1, 0, numSamples);
         renderSpaceUnit (1, bufB, 0.0f, 0.0f);
     }
-    else if (sysMode == 2) // Serial B -> A
+    else if (sysMode == 2)
     {
         bufB.copyFrom (0, 0, buffer, 0, 0, numSamples);
         bufB.copyFrom (1, 0, buffer, 1, 0, numSamples);
@@ -773,7 +1119,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     crossFbAtoB = dspSpaces[0].fbStateL;
     crossFbBtoA = dspSpaces[1].fbStateR;
 
-    // Scene Morphing & Zusammenmischen in Wet-Buffer
     const float lvlA    = params.spaceALevel->load();
     const float lvlB    = params.spaceBLevel->load();
     const float weightA = lvlA * (1.0f - effMorph);
@@ -789,7 +1134,6 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             wetPtr[i] = aPtr[i] * weightA + bPtr[i] * weightB;
     }
 
-    // 4-Band Wet-EQ
     updateWetEqFilters();
     juce::dsp::AudioBlock<float> wetBlock (buffer);
     juce::dsp::ProcessContextReplacing<float> wetCtx (wetBlock);
@@ -798,12 +1142,11 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     wetEqMid2.process (wetCtx);
     wetEqHigh.process (wetCtx);
 
-    // Stereo-Width, Ducking, Gate & Dry/Wet Blend
-    const float width     = params.outWidth->load();
-    const float dryGain   = params.mixDry->load();
-    const float wetGain   = params.mixWet->load();
-    const float outGain   = juce::Decibels::decibelsToGain (params.outGainDb->load());
-    const float duckAmt   = params.duckAmt->load();
+    const float width      = juce::jlimit (0.0f, 2.0f, params.outWidth->load() + modWidth);
+    const float dryGain    = params.mixDry->load();
+    const float wetGain    = params.mixWet->load();
+    const float outGain    = juce::Decibels::decibelsToGain (params.outGainDb->load());
+    const float duckAmt    = params.duckAmt->load();
     const float gateThrLin = juce::Decibels::decibelsToGain (params.gateThr->load());
 
     const float targetDuck = 1.0f - juce::jlimit (0.0f, 0.95f, inPeak * 2.5f * duckAmt);
@@ -813,6 +1156,14 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     gateGainState += (1.0f - std::exp (-blockSec / juce::jmax (0.005f, params.gateRel->load()))) * (targetGate - gateGainState);
 
     const float dynamicWetScalar = wetGain * duckGainState * gateGainState;
+
+    // Subtile Distance / Air-Absorption im Dry-Pfad, sobald Wet zugemischt wird
+    const float avgSize    = 0.5f * (params.spaces[0].revSize->load() + params.spaces[1].revSize->load());
+    const float airBlend   = isBypassed ? 0.0f : juce::jlimit (0.0f, 1.0f, wetGain * (0.45f + 0.55f * avgSize));
+    const float airCutHz   = juce::jmap (airBlend, 20000.0f, 11800.0f);
+    const float airCoeff   = (airBlend > 0.005f)
+                                 ? (1.0f - std::exp (-juce::MathConstants<float>::twoPi * airCutHz / sr))
+                                 : 1.0f;
 
     auto* outL = buffer.getWritePointer (0);
     auto* outR = buffer.getWritePointer (1);
@@ -824,17 +1175,22 @@ void CyberverbX1AudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
 
     for (int i = 0; i < numSamples; ++i)
     {
+        dryAirStateL += airCoeff * (dL[i] - dryAirStateL);
+        dryAirStateR += airCoeff * (dR[i] - dryAirStateR);
+
+        const float dryPlacedL = dL[i] + airBlend * 0.42f * (dryAirStateL - dL[i]);
+        const float dryPlacedR = dR[i] + airBlend * 0.42f * (dryAirStateR - dR[i]);
+
         const float mid  = 0.5f * (outL[i] + outR[i]);
         const float side = 0.5f * (outL[i] - outR[i]) * width;
 
         const float wL = (mid + side) * dynamicWetScalar;
         const float wR = (mid - side) * dynamicWetScalar;
 
-        outL[i] = (dL[i] * effDryGain + wL) * effOutGain;
-        outR[i] = (dR[i] * effDryGain + wR) * effOutGain;
+        outL[i] = (dryPlacedL * effDryGain + wL) * effOutGain;
+        outR[i] = (dryPlacedR * effDryGain + wR) * effOutGain;
     }
 
-    // Output-Peaks & Scope-Ringbuffer
     const float peakL = buffer.getMagnitude (0, 0, numSamples);
     const float peakR = buffer.getMagnitude (1, 0, numSamples);
 
@@ -973,7 +1329,6 @@ void CyberverbX1AudioProcessor::installFactoryPresets (bool overwriteExisting)
             const auto presetName = xml->getStringAttribute ("presetName",
                 juce::File::createFileWithoutCheckingPath (origName).getFileNameWithoutExtension());
 
-            // Unterordner aus presetCategory auslesen (z. B. "Factory/Reverb" -> "Reverb")
             const auto rawCategory = xml->getStringAttribute ("presetCategory", "Factory").trim();
             juce::File targetDir = factoryRoot;
 
@@ -1104,7 +1459,6 @@ bool CyberverbX1AudioProcessor::loadPresetFromFile (const juce::File& file, bool
     std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (file));
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return false;
 
-    // Bei aktivem MIX LOCK den aktuellen Dry/Wet-Wert merken und nach dem Preset-Laden wiederherstellen
     const float lockedDry = params.mixDry->load();
     const float lockedWet = params.mixWet->load();
 

@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include <array>
+#include <vector>
 
 class CyberverbX1AudioProcessor : public juce::AudioProcessor
 {
@@ -297,7 +298,246 @@ private:
         std::array<ModSlotPointers, 4> modSlots;
     } params;
 
-    // Interne DSP-Instanzen pro Space (Delay + Reverb + Filter)
+    // Optimierte 8x8-FDN-Reverb-Engine inkl. 8-Tap Stereo Early Reflections
+    struct ModulatedFdnReverb
+    {
+        static constexpr int numChannels  = 8;
+        static constexpr int numDiffusers = 4;
+        static constexpr int numErTaps    = 4; // 4 Taps L + 4 Taps R = 8 diskrete Erstreflexionen
+
+        static int nextPowerOfTwo (int v) noexcept
+        {
+            int p = 16;
+            while (p < v) p <<= 1;
+            return p;
+        }
+
+        static inline float fastSin01 (float ph) noexcept
+        {
+            const float x = ph * 2.0f - 1.0f;
+            const float y = 4.0f * x * (1.0f - std::abs (x));
+            return y * (0.775f + 0.225f * std::abs (y));
+        }
+
+        static inline float fastSoftLimit (float x) noexcept
+        {
+            const float ax = std::abs (x);
+            if (ax <= 0.65f)
+                return x;
+            const float x2 = x * x;
+            return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        }
+
+        // Stereo Early Reflections für echte Tiefenstaffelung ("Placement" im Raum)
+        struct EarlyReflections
+        {
+            std::vector<float> bufL, bufR;
+            int mask     = 4095;
+            int writePos = 0;
+            float lpL    = 0.0f;
+            float lpR    = 0.0f;
+
+            void allocate (int minSamples)
+            {
+                const int pow2 = nextPowerOfTwo (minSamples + 64);
+                bufL.assign (static_cast<size_t> (pow2), 0.0f);
+                bufR.assign (static_cast<size_t> (pow2), 0.0f);
+                mask     = pow2 - 1;
+                writePos = 0;
+                lpL = lpR = 0.0f;
+            }
+
+            void reset()
+            {
+                std::fill (bufL.begin(), bufL.end(), 0.0f);
+                std::fill (bufR.begin(), bufR.end(), 0.0f);
+                writePos = 0;
+                lpL = lpR = 0.0f;
+            }
+
+            inline void process (float inL, float inR,
+                                 const std::array<int, numErTaps>& tapsL,
+                                 const std::array<int, numErTaps>& tapsR,
+                                 float dampCoeff,
+                                 float& erOutL, float& erOutR) noexcept
+            {
+                bufL[static_cast<size_t> (writePos)] = inL;
+                bufR[static_cast<size_t> (writePos)] = inR;
+
+                // Abgestufte Pegel & gekreuzte Reflexionen (Wand links <-> rechts)
+                constexpr float g[numErTaps] = { 0.44f, 0.34f, 0.26f, 0.19f };
+
+                const float l0 = bufL[static_cast<size_t> ((writePos - tapsL[0]) & mask)] * g[0];
+                const float l1 = bufR[static_cast<size_t> ((writePos - tapsL[1]) & mask)] * g[1];
+                const float l2 = bufL[static_cast<size_t> ((writePos - tapsL[2]) & mask)] * g[2];
+                const float l3 = bufR[static_cast<size_t> ((writePos - tapsL[3]) & mask)] * g[3];
+
+                const float r0 = bufR[static_cast<size_t> ((writePos - tapsR[0]) & mask)] * g[0];
+                const float r1 = bufL[static_cast<size_t> ((writePos - tapsR[1]) & mask)] * g[1];
+                const float r2 = bufR[static_cast<size_t> ((writePos - tapsR[2]) & mask)] * g[2];
+                const float r3 = bufL[static_cast<size_t> ((writePos - tapsR[3]) & mask)] * g[3];
+
+                // Sanfte Wand-Absorption auf den Erstreflexionen
+                lpL += dampCoeff * ((l0 + l1 + l2 + l3) - lpL);
+                lpR += dampCoeff * ((r0 + r1 + r2 + r3) - lpR);
+
+                erOutL = lpL;
+                erOutR = lpR;
+
+                writePos = (writePos + 1) & mask;
+            }
+        };
+
+        struct AllpassStage
+        {
+            std::vector<float> bufL, bufR;
+            int mask     = 15;
+            int writePos = 0;
+            int lengthL  = 1;
+            int lengthR  = 1;
+
+            void allocate (int minLen)
+            {
+                const int pow2 = nextPowerOfTwo (minLen + 16);
+                bufL.assign (static_cast<size_t> (pow2), 0.0f);
+                bufR.assign (static_cast<size_t> (pow2), 0.0f);
+                mask     = pow2 - 1;
+                writePos = 0;
+            }
+
+            void reset()
+            {
+                std::fill (bufL.begin(), bufL.end(), 0.0f);
+                std::fill (bufR.begin(), bufR.end(), 0.0f);
+                writePos = 0;
+            }
+
+            inline void process (float& l, float& r, float g) noexcept
+            {
+                const int readL = (writePos - lengthL) & mask;
+                const int readR = (writePos - lengthR) & mask;
+
+                const float dL = bufL[static_cast<size_t> (readL)];
+                const float dR = bufR[static_cast<size_t> (readR)];
+
+                const float vL = l + dL * g;
+                const float vR = r + dR * g;
+
+                bufL[static_cast<size_t> (writePos)] = vL;
+                bufR[static_cast<size_t> (writePos)] = vR;
+
+                l = dL - vL * g;
+                r = dR - vR * g;
+
+                writePos = (writePos + 1) & mask;
+            }
+        };
+
+        struct GranularOctaveShifter
+        {
+            std::vector<float> bufL, bufR;
+            int mask     = 511;
+            int writePos = 0;
+            float phase  = 0.0f;
+            float lpL    = 0.0f;
+            float lpR    = 0.0f;
+            float hpL    = 0.0f;
+            float hpR    = 0.0f;
+
+            void allocate (int minSamples)
+            {
+                const int pow2 = nextPowerOfTwo (minSamples + 32);
+                bufL.assign (static_cast<size_t> (pow2), 0.0f);
+                bufR.assign (static_cast<size_t> (pow2), 0.0f);
+                mask     = pow2 - 1;
+                writePos = 0;
+                phase    = 0.0f;
+                lpL = lpR = hpL = hpR = 0.0f;
+            }
+
+            void reset()
+            {
+                std::fill (bufL.begin(), bufL.end(), 0.0f);
+                std::fill (bufR.begin(), bufR.end(), 0.0f);
+                writePos = 0;
+                phase    = 0.0f;
+                lpL = lpR = hpL = hpR = 0.0f;
+            }
+
+            inline void process (float inL, float inR, float& outL, float& outR, float grainLenSamples, float invGrainLen) noexcept
+            {
+                bufL[static_cast<size_t> (writePos)] = inL;
+                bufR[static_cast<size_t> (writePos)] = inR;
+
+                phase += invGrainLen;
+                if (phase >= 1.0f)
+                    phase -= 1.0f;
+
+                const float pA = phase;
+                const float pB = (phase >= 0.5f) ? (phase - 0.5f) : (phase + 0.5f);
+
+                const float wA = 1.0f - std::abs (2.0f * pA - 1.0f);
+                const float wB = 1.0f - std::abs (2.0f * pB - 1.0f);
+
+                const float delayA = (1.0f - pA) * grainLenSamples + 2.0f;
+                const float delayB = (1.0f - pB) * grainLenSamples + 2.0f;
+
+                auto readInterp = [&] (const std::vector<float>& b, float dly) noexcept -> float
+                {
+                    const float rPos = static_cast<float> (writePos + mask + 1) - dly;
+                    const int i0 = static_cast<int> (rPos);
+                    const float frac = rPos - static_cast<float> (i0);
+                    return b[static_cast<size_t> (i0 & mask)] * (1.0f - frac)
+                         + b[static_cast<size_t> ((i0 + 1) & mask)] * frac;
+                };
+
+                float rawL = readInterp (bufL, delayA) * wA + readInterp (bufL, delayB) * wB;
+                float rawR = readInterp (bufR, delayA) * wA + readInterp (bufR, delayB) * wB;
+
+                hpL += 0.035f * (rawL - hpL);
+                hpR += 0.035f * (rawR - hpR);
+                rawL -= hpL;
+                rawR -= hpR;
+
+                lpL += 0.42f * (rawL - lpL);
+                lpR += 0.42f * (rawR - lpR);
+
+                outL = fastSoftLimit (lpL);
+                outR = fastSoftLimit (lpR);
+
+                writePos = (writePos + 1) & mask;
+            }
+        };
+
+        EarlyReflections earlyReflections;
+        std::array<AllpassStage, numDiffusers> diffusers;
+        std::vector<float> flatTankBuf;
+        int tankStride   = 16384;
+        int tankMask     = 16383;
+        std::array<int, numChannels> tankWritePos {};
+        std::array<float, numChannels> smoothedDelays {};
+        std::array<float, numChannels> dampFilterState {};
+        std::array<float, numChannels> dcBlockX1 {};
+        std::array<float, numChannels> dcBlockY1 {};
+        std::array<float, numChannels> lfoPhase {};
+        GranularOctaveShifter shimmerShifter;
+        float bloomEnvelope = 0.0f;
+        double sampleRate   = 44100.0;
+
+        void prepare (double sr);
+        void reset();
+        void processBlock (juce::AudioBuffer<float>& buffer,
+                           int spaceIndex,
+                           int algoIndex,
+                           float decaySeconds,
+                           float sizeNorm,
+                           float dampNorm,
+                           float diffuseOrShimmerNorm,
+                           float modDepthNorm,
+                           bool freeze);
+    };
+
+    // Interne DSP-Instanzen pro Space (Delay + Pre-Delay + 8x8 FDN Reverb)
     struct SpaceDspUnit
     {
         juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Lagrange3rd> dlyLineL { 192000 };
@@ -307,7 +547,7 @@ private:
 
         juce::dsp::StateVariableTPTFilter<float> dlyToneFilterL;
         juce::dsp::StateVariableTPTFilter<float> dlyToneFilterR;
-        juce::dsp::Reverb reverb;
+        ModulatedFdnReverb fdnReverb;
 
         float fbStateL = 0.0f;
         float fbStateR = 0.0f;
@@ -336,6 +576,8 @@ private:
     float gateGainState    = 1.0f;
     float crossFbAtoB      = 0.0f;
     float crossFbBtoA      = 0.0f;
+    float dryAirStateL     = 0.0f;
+    float dryAirStateR     = 0.0f;
 
     juce::String currentPresetName     { "Init" };
     juce::String currentPresetCategory {};
