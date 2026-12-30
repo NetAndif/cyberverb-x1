@@ -787,6 +787,8 @@ void CyberverbX1AudioProcessorEditor::showSettingsMenu()
     menu.addItem (21, "UI Scale 100% (1120 x 630)");
     menu.addItem (22, "UI Scale 125% (1400 x 788)");
     menu.addItem (23, "UI Scale 150% (1680 x 945)");
+    menu.addSeparator();
+    menu.addItem (99, "About...");
 
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsButton), [this] (int r)
     {
@@ -805,6 +807,38 @@ void CyberverbX1AudioProcessorEditor::showSettingsMenu()
             case 21: setSize (1120, 630); break;
             case 22: setSize (1400, 788); break;
             case 23: setSize (1680, 945); break;
+			case 99:
+			{
+				auto* aw = new juce::AlertWindow ("ABOUT CYBERVERB X1",
+												"",
+												juce::MessageBoxIconType::InfoIcon,
+												this);
+
+				const juce::String aboutText =
+					"CYBERVERB X1 v" JucePlugin_VersionString "\n\n"
+					"Build Date: " __DATE__ "\n"
+					"Built with JUCE " + juce::String (JUCE_MAJOR_VERSION) + "."
+									+ juce::String (JUCE_MINOR_VERSION) + "."
+									+ juce::String (JUCE_BUILDNUMBER) + "\n"
+					"Author: NetAndif";
+
+				aw->setMessage (aboutText);
+
+				auto* linkBtn = new juce::HyperlinkButton ("https://github.com/NetAndif/cyberverb-x1",
+														juce::URL ("https://github.com/NetAndif/cyberverb-x1"));
+				linkBtn->setSize (340, 24);
+				linkBtn->setName ("");
+                linkBtn->setColour (juce::HyperlinkButton::textColourId, juce::Colours::cyan);
+				aw->addCustomComponent (linkBtn);
+
+				aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+
+				aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw] (int)
+				{
+					delete aw;
+				}), true);
+				break;
+			}            
             default: break;
         }
     });
